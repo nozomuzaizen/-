@@ -1,0 +1,163 @@
+#include<Arduino_FreeRTOS.h>
+
+#define button 2
+#define carRed 3
+#define carYellow 5
+#define carBlue 6
+#define humanRed 11
+#define humanBlue 10
+
+int buttonFlag = 0;                 //ボタンフラグ（信号機タスクで使用するためグローバル変数）
+
+int humanBlueTime = 5000;           // 歩行者青点灯時間(ms) ※シリアルで変更可
+const int carRedTime = 2000;        // 車赤信号の維持時間(ms)
+const int carYellowTime = 2000;     //車黄信号の点灯時間(ms)
+const int blinkTime = 5000;         // 歩行者青点滅時間(ms)
+const int blinkInterval = 500;      // 点滅周期(ms)
+
+//タスクのハンドルを格納するための変数を宣言
+TaskHandle_t TaskTraffic_Handler;
+TaskHandle_t TaskButton_Handler;
+TaskHandle_t TaskSerial_Handler;
+
+//タスクとして実行される関数のプロトコル宣言
+void TaskTraffic(void* pvParameters);   //信号機制御タスク
+void TaskButton(void* pvParameters);    //ボタン監視タスク
+void TaskSerial(void* pvParameters);    //シリアル入力監視タスク
+
+void setup(){
+  Serial.begin(9600);
+  Serial.println("スタート");
+  Serial.println("シリアルで歩行者用青信号点灯時間を変更できます");
+
+  //ピンの設定
+  pinMode(button, INPUT_PULLUP);      //内部抵抗使用
+  pinMode(carRed, OUTPUT);
+  pinMode(carYellow, OUTPUT);
+  pinMode(carBlue, OUTPUT);
+  pinMode(humanRed, OUTPUT);
+  pinMode(humanBlue, OUTPUT);
+
+  // 初期状態
+  digitalWrite(carBlue, HIGH);
+  digitalWrite(humanRed, HIGH);
+
+  // タスク生成
+  xTaskCreate(TaskTraffic, "Traffic", 128, NULL, 2, &TaskTraffic_Handler);
+  xTaskCreate(TaskButton, "Button", 128, NULL, 1, &TaskButton_Handler);
+  xTaskCreate(TaskSerial, "Serial", 128, NULL, 1, &TaskSerial_Handler);
+
+  //RTOSのスケジューラーを開始
+  vTaskStartScheduler();
+}
+
+void loop(){
+
+}
+
+// =================================
+// 信号制御タスク
+// =================================
+void TaskTraffic(void *pvParameters) {
+  while(1){
+    if(buttonFlag) {
+      Serial.println("しばらくお待ちください");
+      Serial.println("歩行者ボタン押下 → 信号切替開始");
+
+      // 黄信号
+      digitalWrite(carBlue, LOW);
+      digitalWrite(carYellow, HIGH);
+      Serial.println("車黄点灯");
+      vTaskDelay(carYellowTime /portTICK_PERIOD_MS);
+      digitalWrite(carYellow, LOW);
+      Serial.println("車黄消灯");
+      
+      // 車赤
+      digitalWrite(carRed, HIGH);
+      Serial.println("車赤点灯");
+
+      //歩行者赤維持
+      vTaskDelay(1000/portTICK_PERIOD_MS);                  // 車赤になって1秒待つ
+
+      //歩行者青（歩行可）
+      digitalWrite(humanRed, LOW);
+      digitalWrite(humanBlue, HIGH);
+      Serial.println("歩行者青点灯");
+      vTaskDelay(humanBlueTime /portTICK_PERIOD_MS);
+
+      // 歩行者青 → 点滅期間（5秒）
+      Serial.println("歩行者青点滅開始");
+      unsigned long startBlink = millis();                //今の時間をstartBlinkに代入
+      while(millis() - startBlink < blinkTime ){          //blinkTimeの時間分繰り返す
+        digitalWrite(humanBlue, LOW);
+        vTaskDelay(blinkInterval/portTICK_PERIOD_MS);
+        digitalWrite(humanBlue, HIGH);
+        vTaskDelay(blinkInterval/portTICK_PERIOD_MS);
+      }
+
+      // 歩行者赤に戻す
+      digitalWrite(humanBlue, LOW);
+      digitalWrite(humanRed, HIGH);
+      Serial.println("歩行者赤に戻す");
+
+      // 車赤を維持
+      vTaskDelay(carRedTime/portTICK_PERIOD_MS);   
+
+      // 車青に戻す
+      digitalWrite(carRed, LOW);
+      digitalWrite(carBlue, HIGH);
+      Serial.println("信号を通常状態に戻しました");
+
+      buttonFlag = 0;
+    }
+    vTaskDelay(100/portTICK_PERIOD_MS); 
+  }
+}
+
+// =================================
+// ボタン監視タスク
+// =================================
+void TaskButton(void *pvParameters) {
+  int counter = 0;                            //（チャタリング防止）
+  int buttonState=0;
+  int lastButtonState = 0;
+  while (1) {
+    buttonState = !digitalRead(button);       //ボタンを押されたら1が出力されるから0を代入
+    if(buttonState == 1 && lastButtonState == 0){
+      counter++;                              //1tick*10回で10tick　→　160ms間押し続ける必要あり
+      if(counter >= 10){
+        counter = 0;
+        lastButtonState = buttonState;
+        buttonFlag=1;                         //ボタンフラグを立てる
+      }
+    }else{
+      counter = 0;
+      lastButtonState = buttonState;
+    }
+    vTaskDelay(1);
+  }
+}
+
+// =================================
+// シリアル通信タスク
+// =================================
+void TaskSerial(void* pvParameters) {
+  while (1) {
+    if(Serial.available()) {                      //1文字以上入力されたか判定　Serial.availavle()で文字があれば1以上をなければ0を返す関数
+      String input = Serial.readStringUntil('\n');//改行まで読み込む
+
+      input.trim();                               //前後の空白や改行を削除
+      int sec = input.toInt();                    //文字列を整数に変換してsecへ代入
+      
+      if(sec >= 5 && sec <= 60) {                 //初期設定より短くならないよう
+        humanBlueTime = sec * 1000;               //入力された秒数を変換(s)→(ms)しhumanBlueTimeへ代入    
+        Serial.print("歩行者青信号維持時間を ");
+        Serial.print(sec);
+        Serial.println(" 秒に変更しました。");
+      } else {
+        Serial.println("5〜60の範囲で秒数を入力してください。");
+      }
+    }
+    vTaskDelay(100/portTICK_PERIOD_MS);
+  }
+}
